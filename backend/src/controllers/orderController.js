@@ -14,6 +14,10 @@ const {
 	ORDERING_STATUSES,
 	isStockLockedStatus
 } = require('../utils/stockHelpers');
+const {
+	priceCheckoutItem,
+	clampShippingCostCents
+} = require('../utils/checkoutPrice');
 const { verifyAdminPassword } = require('../utils/adminAuth');
 const { normalizeSearchQuery } = require('../utils/searchQuery');
 const {
@@ -661,10 +665,11 @@ const createUserOrder = async (req, res) => {
     }
 
     let merchandiseTotalCents = 0;
+    const pricedItems = [];
     for (const item of items) {
-      if (!item.productId || !item.quantity || item.unitPriceCents == null) {
+      if (!item.productId) {
         await t.rollback();
-        return res.status(400).json({ success: false, message: 'Each item requires productId, quantity, unitPriceCents' });
+        return res.status(400).json({ success: false, message: 'Each item requires a productId' });
       }
       const product = await Product.findByPk(item.productId, {
         transaction: t,
@@ -675,15 +680,23 @@ const createUserOrder = async (req, res) => {
         return res.status(400).json({ success: false, message: `Product ${item.productId} not found` });
       }
 
-      const stockCheck = await checkItemStockAvailability(product, item, item.quantity);
-      if (!stockCheck.available) {
+      const priced = await priceCheckoutItem(product, item, t);
+      if (!priced.ok) {
         await t.rollback();
-        return res.status(400).json({ success: false, message: formatStockErrorMessage(product, item) });
+        return res.status(400).json({ success: false, message: priced.message });
       }
 
-      merchandiseTotalCents += item.quantity * item.unitPriceCents;
+      const stockCheck = await checkItemStockAvailability(product, priced.item, priced.item.quantity);
+      if (!stockCheck.available) {
+        await t.rollback();
+        return res.status(400).json({ success: false, message: formatStockErrorMessage(product, priced.item) });
+      }
+
+      pricedItems.push(priced.item);
+      merchandiseTotalCents += priced.item.quantity * priced.item.unitPriceCents;
     }
-    const totalAmountCents = merchandiseTotalCents + (Number.isFinite(shippingCostCents) ? shippingCostCents : 0);
+    const chargedShippingCents = clampShippingCostCents(shippingCostCents);
+    const totalAmountCents = merchandiseTotalCents + chargedShippingCents;
 
     const customerInfo = {
       email: user.email,
@@ -698,7 +711,7 @@ const createUserOrder = async (req, res) => {
       customerInfo,
       status: 'pending',
       totalAmountCents,
-      shippingCostCents,
+      shippingCostCents: chargedShippingCents,
       currency,
       paymentMethod,
       shippingAddress,
@@ -708,7 +721,7 @@ const createUserOrder = async (req, res) => {
       stockLocked: false
     }, { transaction: t });
 
-    for (const item of items) {
+    for (const item of pricedItems) {
       await createOrderItemRecord(order.id, item, t);
     }
 
@@ -763,10 +776,11 @@ const createGuestOrder = async (req, res) => {
     }
 
     let merchandiseTotalCents = 0;
+    const pricedItems = [];
     for (const item of items) {
-      if (!item.productId || !item.quantity || item.unitPriceCents == null) {
+      if (!item.productId) {
         await t.rollback();
-        return res.status(400).json({ success: false, message: 'Each item requires productId, quantity, unitPriceCents' });
+        return res.status(400).json({ success: false, message: 'Each item requires a productId' });
       }
       const product = await Product.findByPk(item.productId, {
         transaction: t,
@@ -777,15 +791,23 @@ const createGuestOrder = async (req, res) => {
         return res.status(400).json({ success: false, message: `Product ${item.productId} not found` });
       }
 
-      const stockCheck = await checkItemStockAvailability(product, item, item.quantity);
-      if (!stockCheck.available) {
+      const priced = await priceCheckoutItem(product, item, t);
+      if (!priced.ok) {
         await t.rollback();
-        return res.status(400).json({ success: false, message: formatStockErrorMessage(product, item) });
+        return res.status(400).json({ success: false, message: priced.message });
       }
 
-      merchandiseTotalCents += item.quantity * item.unitPriceCents;
+      const stockCheck = await checkItemStockAvailability(product, priced.item, priced.item.quantity);
+      if (!stockCheck.available) {
+        await t.rollback();
+        return res.status(400).json({ success: false, message: formatStockErrorMessage(product, priced.item) });
+      }
+
+      pricedItems.push(priced.item);
+      merchandiseTotalCents += priced.item.quantity * priced.item.unitPriceCents;
     }
-    const totalAmountCents = merchandiseTotalCents + (Number.isFinite(shippingCostCents) ? shippingCostCents : 0);
+    const chargedShippingCents = clampShippingCostCents(shippingCostCents);
+    const totalAmountCents = merchandiseTotalCents + chargedShippingCents;
 
     const customerInfo = {
       email: billingInfo.email,
@@ -800,7 +822,7 @@ const createGuestOrder = async (req, res) => {
       customerInfo,
       status: 'pending',
       totalAmountCents,
-      shippingCostCents,
+      shippingCostCents: chargedShippingCents,
       currency,
       paymentMethod,
       shippingAddress,
@@ -810,7 +832,7 @@ const createGuestOrder = async (req, res) => {
       stockLocked: false
     }, { transaction: t });
 
-    for (const item of items) {
+    for (const item of pricedItems) {
       await createOrderItemRecord(order.id, item, t);
     }
 
